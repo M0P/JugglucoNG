@@ -185,6 +185,15 @@ object HistoryRepositoryAccess {
             .onFailure { Log.stack(TAG, "getDeletedHistoryTimestampsForSensorOrNull failed", it) }
             .getOrNull()
 
+    fun getDeletedPastHistoryTimestampsForSensorOrNull(
+        sensorSerial: String,
+        startTime: Long,
+        endTime: Long,
+    ): LongArray? =
+        runCatching { bridge?.getDeletedPastHistoryTimestampsForSensorBlocking(sensorSerial, startTime, endTime) }
+            .onFailure { Log.stack(TAG, "getDeletedPastHistoryTimestampsForSensorOrNull failed", it) }
+            .getOrNull()
+
     @JvmStatic
     fun isMinuteDeletedByUserOrNull(sensorSerial: String, timestamp: Long): Boolean? =
         runCatching { bridge?.isMinuteDeletedByUserBlocking(sensorSerial, timestamp) }
@@ -202,6 +211,11 @@ object HistoryRepositoryAccess {
         runCatching { bridge?.getMainSensorOwnershipForNotification(startTimeMs) }
             .onFailure { Log.stack(TAG, "getMainSensorOwnership failed", it) }
             .getOrNull() ?: tk.glucodata.chart.MainSensorOwnership.NONE
+
+    internal fun previousChartSeries(startTimeMs: Long, isMmol: Boolean, excluded: List<String>) =
+        runCatching { bridge?.previousChartSeries(startTimeMs, isMmol, excluded) }
+            .onFailure { Log.stack(TAG, "Previous sensor chart query failed", it) }
+            .getOrNull().orEmpty()
 
     @JvmStatic
     fun getHistoryForSensor(

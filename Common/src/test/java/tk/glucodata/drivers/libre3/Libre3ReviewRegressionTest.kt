@@ -20,6 +20,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowSystem
 import org.robolectric.shadows.ShadowSystemClock
 import tk.glucodata.*
 import tk.glucodata.drivers.VirtualGlucoseSensorBridge
@@ -630,6 +631,104 @@ class Libre3ReviewRegressionTest {
         }
     }
 
+    @Test fun aNewSensorCannotStealASoloExport() = healthHandoff(solo = true) { current, liveExport ->
+        stamp(current)
+        SensorBluetooth.gattcallbacks.add(manager)
+        liveExport.invoke(manager)
+        liveExport.invoke(current)
+        assertEquals(listOf("CURRENT", "CURRENT"), healthWrites.map { it.second })
+        current.setPause(true)
+        liveExport.invoke(manager)
+        assertEquals(listOf("CURRENT", "CURRENT", sensor), healthWrites.map { it.second })
+    }
+
+    @Test fun aLiveSensorKeepsTheHealthConnectExport() = healthHandoff { current, liveExport ->
+        stamp(current)
+        liveExport.invoke(manager)
+        assertEquals(listOf("CURRENT"), healthWrites.map { it.second })
+    }
+
+    @Test fun aPausedSensorHandsTheHealthConnectExportOver() = healthHandoff { current, liveExport ->
+        stamp(current)
+        current.setPause(true)
+        liveExport.invoke(manager)
+        assertEquals(listOf("CURRENT", sensor), healthWrites.map { it.second })
+        // Back, the paused sensor does not take it back from the one now exporting.
+        current.setPause(false)
+        stamp(manager)
+        liveExport.invoke(current)
+        assertEquals(listOf("CURRENT", sensor), healthWrites.map { it.second })
+    }
+
+    @Test fun aSilentSensorHandsTheHealthConnectExportOver() = healthHandoff { current, liveExport ->
+        stamp(current)
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(16))
+        liveExport.invoke(manager)
+        assertEquals(listOf("CURRENT", sensor), healthWrites.map { it.second })
+    }
+
+    @Test fun aLiveSensorWithoutTheExportDoesNotHoldItForAPausedOwner() = healthHandoff { current, liveExport ->
+        val third = Libre3BleManager("THIRD")
+        try {
+            SensorBluetooth.gattcallbacks.add(third)
+            liveExport.invoke(current)
+            stamp(manager)
+            stamp(third)
+            current.setPause(true)
+            // The third sensor is live but has no export to hold: the first to ask takes it over.
+            liveExport.invoke(manager)
+            assertEquals(listOf("CURRENT", "CURRENT", sensor), healthWrites.map { it.second })
+        } finally {
+            third.setPause(true)
+            third.close()
+        }
+    }
+
+    @Test fun aSensorAddedAfterTheClaimThatNeverExportsDoesNotHoldIt() = healthHandoff { current, liveExport ->
+        val third = Libre3BleManager("THIRD")
+        try {
+            // Added after the claim and live, but it publishes without the export.
+            SensorBluetooth.gattcallbacks.add(third)
+            stamp(third)
+            stamp(current)
+            current.setPause(true)
+            liveExport.invoke(manager)
+            assertEquals(listOf("CURRENT", sensor), healthWrites.map { it.second })
+        } finally {
+            third.setPause(true)
+            third.close()
+        }
+    }
+
+    /** [current] has claimed the live Health Connect export from [manager]; then [check]. */
+    private fun healthHandoff(solo: Boolean = false, check: (Libre3BleManager, java.lang.reflect.Method) -> Unit) {
+        if (Applic.isWearable) return
+        val oldBlue = SensorBluetooth.blueone
+        val oldCallbacks = SensorBluetooth.gattcallbacks.toList()
+        val current = Libre3BleManager("CURRENT")
+        val liveExport = SuperGattCallback::class.java.getDeclaredMethod("exportToHealthConnect").apply { isAccessible = true }
+        try {
+            SensorBluetooth.blueone = SensorBluetooth()
+            SensorBluetooth.gattcallbacks.clear()
+            if (!solo) SensorBluetooth.gattcallbacks.add(manager)
+            SensorBluetooth.gattcallbacks.add(current)
+            liveExport.invoke(current)
+            check(current, liveExport)
+        } finally {
+            current.setPause(true)
+            current.close()
+            SensorBluetooth.gattcallbacks.clear()
+            SensorBluetooth.gattcallbacks.addAll(oldCallbacks)
+            SensorBluetooth.blueone = oldBlue
+        }
+    }
+
+    /** [callback] took a reading just now, by the clock the callbacks read. */
+    private fun stamp(callback: SuperGattCallback) {
+        (SuperGattCallback::class.java.getDeclaredField("charcha").apply { isAccessible = true }.get(callback) as LongArray)[0] =
+            ShadowSystem.currentTimeMillis()
+    }
+
     @Test fun setupTimeoutDoesNotRejectAnIdentity() {
         val hs = Libre3Handshake(Libre3Handshake.Mode.FULL, ByteArray(4), null, null)
         Libre3Handshake::class.java.getDeclaredField("stage").apply { isAccessible = true }.set(hs, Libre3Handshake.Stage.AWAIT_CERT_ACCEPTED)
@@ -943,6 +1042,89 @@ class Libre3ReviewRegressionTest {
         assertTrue(result.exceptionOrNull() is IllegalStateException)
         assertFalse(Libre3Persistence.hasIdentities(context))
     }
+
+    @Test fun nativeShortAliasIsClaimedWithoutCreatingDuplicateCallback() {
+        Libre3Persistence.saveSensor(context, pairing())
+        assertTrue(Libre3IdentityAdapter.isNativeShortForm("4ABC", sensor))
+        assertTrue(Libre3IdentityAdapter.isNativeShortForm("4abc", sensor))
+        assertFalse(Libre3IdentityAdapter.isNativeShortForm("34ABC", sensor))
+        assertFalse(Libre3IdentityAdapter.isNativeShortForm("ABC", sensor))
+        assertFalse(Libre3IdentityAdapter.isNativeShortForm(sensor, sensor))
+        assertFalse(Libre3IdentityAdapter.isNativeShortForm(sensor, "E07A-$sensor"))
+        assertFalse(Libre3IdentityAdapter.isNativeShortForm("XX$sensor", sensor))
+
+        assertTrue(Libre3IdentityAdapter.hasPersistedManagedRecord("4ABC"))
+        assertTrue(Libre3IdentityAdapter.matchesCallbackId("4ABC", sensor))
+        assertTrue(Libre3IdentityAdapter.matchesCallbackId(sensor, "4ABC"))
+        assertEquals(0L, Libre3IdentityAdapter.resolveCallbackDataptr("4ABC"))
+
+        // Claiming the short alias suppresses a generic callback without creating a second driver
+        // or letting an alias removal wipe the persisted sensor.
+        assertNull(Libre3IdentityAdapter.createManagedCallback(context, "4ABC", 0L))
+        assertNull(Libre3IdentityAdapter.resolveCanonicalSensorId("4ABC"))
+        Libre3IdentityAdapter.removePersistedSensor(context, "4ABC")
+        assertTrue(Libre3Persistence.hasSensor(context, sensor))
+
+        // Legacy native names stay separate from the managed record.
+        assertFalse(Libre3IdentityAdapter.hasPersistedManagedRecord("XX$sensor"))
+        assertFalse(Libre3IdentityAdapter.hasPersistedManagedRecord("E07A-XX$sensor"))
+        assertFalse(Libre3IdentityAdapter.matchesCallbackId("XX$sensor", sensor))
+    }
+
+    @Test fun nativeShortAliasOwnedByAnotherSensorIsNotClaimed() {
+        Libre3Persistence.saveSensor(context, pairing())
+        Libre3ReviewNatives.fullNames["4ABC"] = sensor
+        assertTrue(Libre3IdentityAdapter.hasPersistedManagedRecord("4ABC"))
+        assertTrue(Libre3IdentityAdapter.matchesCallbackId("4ABC", sensor))
+
+        Libre3ReviewNatives.fullNames["4ABC"] = "0D9994ABC"
+        assertFalse(Libre3IdentityAdapter.hasPersistedManagedRecord("4ABC"))
+        assertFalse(Libre3IdentityAdapter.matchesCallbackId("4ABC", sensor))
+        assertFalse(Libre3IdentityAdapter.matchesCallbackId(sensor, "4ABC"))
+    }
+
+    @Test fun ambiguousUnresolvedNativeShortAliasIsRefusedUntilNativeResolvesOwner() {
+        val other = "0D9994ABC"
+        Libre3Persistence.saveSensor(context, pairing())
+        Libre3Persistence.saveSensor(context, pairing().copy(sensorId = other))
+        SensorIdentity.invalidateCaches()
+
+        // Native has not established ownership for "4ABC" yet: refuse the ambiguous alias.
+        assertFalse(Libre3IdentityAdapter.hasPersistedManagedRecord("4ABC"))
+        assertFalse(Libre3IdentityAdapter.matchesCallbackId("4ABC", sensor))
+        assertFalse(Libre3IdentityAdapter.matchesCallbackId(sensor, "4ABC"))
+        assertFalse(Libre3IdentityAdapter.matchesCallbackId("4ABC", other))
+        assertFalse(Libre3IdentityAdapter.matchesCallbackId(other, "4ABC"))
+
+        // Once native resolves the short name to one sensor, only that sensor claims it.
+        Libre3ReviewNatives.fullNames["4ABC"] = sensor
+        assertTrue(Libre3IdentityAdapter.hasPersistedManagedRecord("4ABC"))
+        assertTrue(Libre3IdentityAdapter.matchesCallbackId("4ABC", sensor))
+        assertFalse(Libre3IdentityAdapter.matchesCallbackId("4ABC", other))
+    }
+
+    @Test fun ensureNativeWindowInvalidatesStaleNegativeIdentityCache() {
+        Libre3Persistence.saveSensor(context, pairing())
+        Libre3ReviewNatives.shellPtr = 0L
+        SensorIdentity.invalidateCaches()
+        // Populate nativeCanonicalCache[sensor] with NULL_SENTINEL before the mirror shell exists.
+        assertFalse(SensorIdentity.matches("NATIVE_ALIAS", sensor))
+
+        val fresh = Libre3BleManager(sensor)
+        try {
+            Libre3BleManager::class.java.getDeclaredMethod("ensureNativeWindow")
+                .apply { isAccessible = true }.invoke(fresh)
+            assertTrue(Libre3ReviewNatives.ensureShellCalls > 0)
+            // After shell creation, nativeCanonicalCache[sensor] must be cleared so native-backed
+            // resolution sees the new shell instead of the stale NULL_SENTINEL entry.
+            Libre3ReviewNatives.fullNames["NATIVE_ALIAS"] = sensor
+            assertTrue(SensorIdentity.matches("NATIVE_ALIAS", sensor))
+            assertTrue(SensorIdentity.matches(sensor, "4ABC"))
+        } finally {
+            fresh.setPause(true)
+            fresh.close()
+        }
+    }
 }
 
 class Libre3ReviewApplication : Applic() { override fun onCreate() {} }
@@ -966,10 +1148,14 @@ class Libre3ReviewNatives {
         var activeNames = emptyArray<String>()
         var selectedName: String? = null
         val finishedNames = mutableSetOf<String>()
+        val fullNames = mutableMapOf<String, String>()
+        var shellPtr = 1L
+        var ensureShellCalls = 0
         fun reset() {
             libreviewWakes = 0; cloneWakes = 0
             stockWrites = 0; resolvedWrites = 0; nativeSeconds.clear(); nativeWrites.clear(); nativeTrends.clear(); refusedSeconds = emptySet(); wearDays = 0; activationSec = 0L; wakes.clear(); accountNumber = 0L
             activeNames = emptyArray(); selectedName = null; finishedNames.clear()
+            fullNames.clear(); shellPtr = 1L; ensureShellCalls = 0
             legacyAddress = null; legacyPin = null; legacyStartMs = 0L; legacyEndMs = 0L; freed.clear()
         }
         @JvmStatic @Implementation fun __staticInitializer__() {}
@@ -991,7 +1177,19 @@ class Libre3ReviewNatives {
         var legacyEndMs = 0L
         val freed = mutableListOf<Long>()
         @JvmStatic @Implementation fun resolveFullSensorName(name: String): String? =
-            if (name.startsWith("XX")) "E07A-$name" else null
+            fullNames[name] ?: if (name.startsWith("XX")) "E07A-$name" else null
+        @JvmStatic @Implementation fun ensureSensorShellWithCapacity(serial: String, startSec: Long, minRecords: Int): Long {
+            ensureShellCalls++
+            shellPtr = 1L
+            fullNames[serial] = serial
+            if (serial.length > 5 && !serial.startsWith("X-")) {
+                fullNames[serial.substring(5)] = serial
+            }
+            return shellPtr
+        }
+        @JvmStatic @Implementation fun ensureSensorShell(serial: String, startSec: Long): Long =
+            ensureSensorShellWithCapacity(serial, startSec, 0)
+        @JvmStatic @Implementation fun setSensorManagedFamily(serial: String, code: Int) {}
         @JvmStatic @Implementation fun getDeviceAddress(dataptr: Long, getnew: Boolean): String? = legacyAddress
         @JvmStatic @Implementation fun getsensorptr(dataptr: Long): Long = if (dataptr != 0L) dataptr + 1 else 0L
         @JvmStatic @Implementation fun getpin(sensorptr: Long): ByteArray? = legacyPin
@@ -1005,7 +1203,7 @@ class Libre3ReviewNatives {
         @JvmStatic @Implementation fun wakeLibreviewForLiveReading() { libreviewWakes++ }
         @JvmStatic @Implementation fun wakestreamonly() { cloneWakes++ }
         @JvmStatic @Implementation fun getSensorStreamCapacity(serial: String): Int = 32 * 24 * 60
-        @JvmStatic @Implementation fun str2sensorptr(serial: String): Long = 1L
+        @JvmStatic @Implementation fun str2sensorptr(serial: String): Long = shellPtr
         @JvmStatic @Implementation fun activeSensors(): Array<String> = activeNames.filterNot(::sensorFinishedById).toTypedArray()
         @JvmStatic @Implementation fun lastsensorname(): String? = selectedName
         @JvmStatic @Implementation fun currentsensorname(): String? = selectedName
