@@ -19,6 +19,7 @@ import tk.glucodata.Log
 import tk.glucodata.WearAlertConfigSync
 import tk.glucodata.WearAlertConfigSyncTests
 import tk.glucodata.resetAlertRepositoryFlags
+import kotlin.math.abs
 
 /**
  * T2 storage contract for the rearm margin:
@@ -126,7 +127,11 @@ class RearmMarginUnitTests {
         )
 
     /** Minimal phone-authored snapshot carrying only the rearm margin under test. */
-    private fun syncSnapshot(sourceIsMmol: Boolean, rearmMargin: Float?): WearAlertConfigSync.Snapshot =
+    private fun syncSnapshot(
+        sourceIsMmol: Boolean,
+        rearmMargin: Float?,
+        defaultSnoozeMinutes: Int = 15,
+    ): WearAlertConfigSync.Snapshot =
         WearAlertConfigSync.Snapshot(
             sourceIsMmol = sourceIsMmol,
             configs = listOf(
@@ -135,6 +140,7 @@ class RearmMarginUnitTests {
                     enabled = true,
                     threshold = if (sourceIsMmol) 3.2f else 58f,
                     rearmMargin = rearmMargin,
+                    defaultSnoozeMinutes = defaultSnoozeMinutes,
                 ),
             ),
         )
@@ -768,5 +774,476 @@ class RearmMarginUnitTests {
         assertNull(canonicalMargin(AlertType.VERY_LOW))
         assertNoMigrationMarker()
         assertEquals(10f, loadedMargin(AlertType.VERY_LOW), 0.001f)
+    }
+
+    // ------------------------------------------- Pflichtfall coverage (T3)
+
+    @Test
+    fun mmolMarginsFromZeroToThreeRoundTripExactlyThroughCanonicalMgDlInt() {
+        // Arrange (Pflichtfall 1): a legacy float that must stay untouched, plus
+        // per-value deviating canonical seeds below. Seed 54 reads as 3.0 mmol,
+        // so it only collides with the 3.0 input; for 3.0 seed 53 instead.
+        seedLegacyMargin(AlertType.VERY_LOW, 7.5f)
+
+        for (tenths in 0..30) {
+            val valueMmol = tenths / 10f
+            val expectedMgDl = Math.round(valueMmol * 18.0182f)
+            seedCanonicalMargin(AlertType.VERY_LOW, if (tenths == 30) 53 else 54)
+            Applic.unit = 1
+
+            // Act: consciously save each grid value in mmol mode.
+            AlertRepository.saveConfig(veryLowConfig(isMmol = true, rearmMargin = valueMmol))
+
+            // Assert: stored once as round(value * 18.0182), at most 0.5 mg/dL off.
+            val stored = canonicalMargin(AlertType.VERY_LOW)
+            assertEquals("canonical for $valueMmol mmol", expectedMgDl, stored)
+            assertTrue(
+                "stored $stored must be within 0.5 of ${valueMmol * 18.0182f} for $valueMmol mmol",
+                abs(stored!!.toFloat() - valueMmol * 18.0182f) <= 0.5f,
+            )
+
+            // Assert: mg/dL reads the expected whole value, mmol reads back exactly.
+            Applic.unit = 0
+            assertEquals(
+                "mg/dL read for $valueMmol mmol",
+                expectedMgDl.toFloat(),
+                loadedMargin(AlertType.VERY_LOW),
+                0f,
+            )
+
+            Applic.unit = 1
+            assertEquals(
+                "mmol round-trip for $valueMmol mmol",
+                valueMmol,
+                loadedMargin(AlertType.VERY_LOW),
+                0f,
+            )
+            assertLegacyUnchanged(AlertType.VERY_LOW, 7.5f)
+            assertNoMigrationMarker()
+        }
+    }
+
+    @Test
+    fun wholeMgDlMarginsFromZeroTo54SurviveMmolDisplayAndBackUnchanged() {
+        // Arrange (Pflichtfall 2): every whole mg/dL value 0..54, covering both the
+        // mg/dL UI maximum (50) and the canonical ceiling (54). Per value a deviating
+        // canonical seed is required for the save guard: seed 54 reads as 54 mg/dL,
+        // so it only collides with input 54; for 54 seed 53 instead.
+        for (mgDl in 0..54) {
+            seedCanonicalMargin(AlertType.VERY_LOW, if (mgDl == 54) 53 else 54)
+            Applic.unit = 0
+
+            // Act: consciously save in mg/dL mode.
+            AlertRepository.saveConfig(veryLowConfig(isMmol = false, rearmMargin = mgDl.toFloat()))
+
+            // Assert: mg/dL save and read are identical.
+            assertEquals("canonical for $mgDl mg/dL", mgDl, canonicalMargin(AlertType.VERY_LOW))
+            assertEquals(
+                "mg/dL read for $mgDl mg/dL",
+                mgDl.toFloat(),
+                loadedMargin(AlertType.VERY_LOW),
+                0f,
+            )
+
+            // Act: display once in mmol (round-to-tenth conversion on read).
+            Applic.unit = 1
+            val expectedMmol = Math.round((mgDl / 18.0182f) * 10f) / 10f
+            assertEquals(
+                "mmol display for $mgDl mg/dL",
+                expectedMmol,
+                loadedMargin(AlertType.VERY_LOW),
+                0f,
+            )
+
+            // Assert: switching back leaves the canonical int untouched and the
+            // mmol display afterwards is exactly the same as before.
+            Applic.unit = 0
+            assertEquals(mgDl.toFloat(), loadedMargin(AlertType.VERY_LOW), 0f)
+            assertEquals("canonical after mmol display for $mgDl mg/dL", mgDl, canonicalMargin(AlertType.VERY_LOW))
+
+            Applic.unit = 1
+            assertEquals(expectedMmol, loadedMargin(AlertType.VERY_LOW), 0f)
+            assertNull(legacyMargin(AlertType.VERY_LOW))
+            assertNoMigrationMarker()
+        }
+    }
+
+    @Test
+    fun legacyMargin0Point6IsAmbiguousInMgDlModeAndDefaultsInBothUnitsWithoutWriting() {
+        // Arrange (Pflichtfall 6): legacy-only 0.6; it lies in the ambiguous
+        // (0, 3.0] range, so it must never be guessed as a unit.
+        seedLegacyMargin(AlertType.VERY_LOW, 0.6f)
+        Applic.unit = 0
+
+        // Act / Assert: mg/dL default (10), and saving the loaded config with a
+        // changed neighbour still writes no canonical key or marker.
+        assertEquals(
+            AlertDefaults.THRESHOLD_REARM_MARGIN_MGDL,
+            loadedMargin(AlertType.VERY_LOW),
+            0.001f,
+        )
+        val loadedMgdl = AlertRepository.loadConfig(AlertType.VERY_LOW)
+        AlertRepository.saveConfig(loadedMgdl.copy(defaultSnoozeMinutes = 25))
+
+        assertEquals(25, AlertRepository.loadConfig(AlertType.VERY_LOW).defaultSnoozeMinutes)
+        assertNull(canonicalMargin(AlertType.VERY_LOW))
+        assertTrue(alertPrefs().all[legacyKey(AlertType.VERY_LOW)] is Float)
+        assertLegacyUnchanged(AlertType.VERY_LOW, 0.6f)
+        assertNoMigrationMarker()
+
+        // Act / Assert: same in mmol mode (0.6 here is the unit default, not the
+        // stored legacy value being honoured).
+        Applic.unit = 1
+        assertEquals(
+            AlertDefaults.THRESHOLD_REARM_MARGIN_MMOL,
+            loadedMargin(AlertType.VERY_LOW),
+            0.001f,
+        )
+        val loadedMmol = AlertRepository.loadConfig(AlertType.VERY_LOW)
+        AlertRepository.saveConfig(loadedMmol.copy(defaultSnoozeMinutes = 30))
+
+        assertEquals(30, AlertRepository.loadConfig(AlertType.VERY_LOW).defaultSnoozeMinutes)
+        assertNull(canonicalMargin(AlertType.VERY_LOW))
+        assertTrue(alertPrefs().all[legacyKey(AlertType.VERY_LOW)] is Float)
+        assertLegacyUnchanged(AlertType.VERY_LOW, 0.6f)
+        assertNoMigrationMarker()
+    }
+
+    @Test
+    fun legacyMargin50Reads2Point8InMmolAndExactly50InMgDlAndCyclesDoNotMaterialise() {
+        // Arrange (Pflichtfall 8): legacy-only 50 mg/dL, above the ambiguous range.
+        seedLegacyMargin(AlertType.VERY_LOW, 50f)
+
+        // Act / Assert: initial cross-unit readings.
+        Applic.unit = 1
+        assertEquals(2.8f, loadedMargin(AlertType.VERY_LOW), 0.001f)
+        Applic.unit = 0
+        assertEquals(50f, loadedMargin(AlertType.VERY_LOW), 0f)
+
+        // Act: at least two full load/save cycles across a unit switch each way.
+        repeat(2) {
+            Applic.unit = 1
+            val loadedMmol = AlertRepository.loadConfig(AlertType.VERY_LOW)
+            assertEquals(2.8f, loadedMmol.rearmMargin!!, 0.001f)
+            AlertRepository.saveConfig(loadedMmol)
+
+            Applic.unit = 0
+            val loadedMgdl = AlertRepository.loadConfig(AlertType.VERY_LOW)
+            assertEquals(50f, loadedMgdl.rearmMargin!!, 0f)
+            AlertRepository.saveConfig(loadedMgdl)
+        }
+
+        // Assert: still exactly 50 mg/dL (never 50.45, never the default), and the
+        // cycles materialised no canonical key; the legacy float is unchanged.
+        Applic.unit = 1
+        assertEquals(2.8f, loadedMargin(AlertType.VERY_LOW), 0.001f)
+        Applic.unit = 0
+        assertEquals(50f, loadedMargin(AlertType.VERY_LOW), 0f)
+        assertNull(canonicalMargin(AlertType.VERY_LOW))
+        assertTrue(alertPrefs().all[legacyKey(AlertType.VERY_LOW)] is Float)
+        assertLegacyUnchanged(AlertType.VERY_LOW, 50f)
+        assertNoMigrationMarker()
+    }
+
+    @Test
+    fun uiMaximaMmol3AndMgDl50AreStoredAsCanonical54And50AndReadBackExactly() {
+        // Arrange (Pflichtfall 9 + 16d, mmol maximum): seed 53 is deviating —
+        // seed 54 would read as 3.0 mmol and the save guard would keep it.
+        seedCanonicalMargin(AlertType.VERY_LOW, 53)
+        Applic.unit = 1
+
+        // Act: consciously save the mmol UI maximum.
+        AlertRepository.saveConfig(veryLowConfig(isMmol = true, rearmMargin = 3.0f))
+
+        // Assert: canonical 54; reads 54 mg/dL and back in mmol exactly 3.0 (not
+        // the 0.6 default), and the canonical int is still 54 afterwards.
+        assertEquals(54, canonicalMargin(AlertType.VERY_LOW))
+        assertNull(legacyMargin(AlertType.VERY_LOW))
+        assertNoMigrationMarker()
+
+        Applic.unit = 0
+        assertEquals(54f, loadedMargin(AlertType.VERY_LOW), 0f)
+
+        Applic.unit = 1
+        assertEquals(3.0f, loadedMargin(AlertType.VERY_LOW), 0f)
+        assertEquals(54, canonicalMargin(AlertType.VERY_LOW))
+
+        // Arrange (mg/dL maximum): canonical 54 is deviating from 50 in mg/dL mode.
+        seedCanonicalMargin(AlertType.VERY_LOW, 54)
+        Applic.unit = 0
+
+        // Act: consciously save the mg/dL UI maximum.
+        AlertRepository.saveConfig(veryLowConfig(isMmol = false, rearmMargin = 50f))
+
+        // Assert: canonical 50; displays 2.8 in mmol and reads back exactly 50.
+        assertEquals(50, canonicalMargin(AlertType.VERY_LOW))
+        assertNull(legacyMargin(AlertType.VERY_LOW))
+        assertNoMigrationMarker()
+
+        Applic.unit = 1
+        assertEquals(2.8f, loadedMargin(AlertType.VERY_LOW), 0.001f)
+
+        Applic.unit = 0
+        assertEquals(50f, loadedMargin(AlertType.VERY_LOW), 0f)
+        assertEquals(50, canonicalMargin(AlertType.VERY_LOW))
+    }
+
+    @Test
+    fun ambiguousLegacy2DefaultsPerTypeForThresholdAndForecastAlerts() {
+        // Arrange (Pflichtfall 12): ambiguous legacy 2.0 seeded for every relevant
+        // type (keys are per-type, so seeding all up front also proves one type's
+        // load never touches another type's key).
+        // Pin the ticket literals explicitly: the expectations below use literals,
+        // and these asserts fail with a clear message if a default constant drifts.
+        assertEquals(
+            "THRESHOLD_REARM_MARGIN_MGDL must remain the ticket literal 10 mg/dL",
+            10f,
+            AlertDefaults.THRESHOLD_REARM_MARGIN_MGDL,
+            0f,
+        )
+        assertEquals(
+            "THRESHOLD_REARM_MARGIN_MMOL must remain the ticket literal 0.6 mmol/L",
+            0.6f,
+            AlertDefaults.THRESHOLD_REARM_MARGIN_MMOL,
+            0f,
+        )
+        assertEquals(
+            "FORECAST_REARM_MARGIN_MGDL must remain the ticket literal 20 mg/dL",
+            20f,
+            AlertDefaults.FORECAST_REARM_MARGIN_MGDL,
+            0f,
+        )
+        assertEquals(
+            "FORECAST_REARM_MARGIN_MMOL must remain the ticket literal 1.1 mmol/L",
+            1.1f,
+            AlertDefaults.FORECAST_REARM_MARGIN_MMOL,
+            0f,
+        )
+        val expectedDefaults = listOf(
+            Triple(AlertType.LOW, 10f, 0.6f),
+            Triple(AlertType.HIGH, 10f, 0.6f),
+            Triple(AlertType.VERY_LOW, 10f, 0.6f),
+            Triple(AlertType.VERY_HIGH, 10f, 0.6f),
+            Triple(AlertType.PRE_LOW, 20f, 1.1f),
+            Triple(AlertType.PRE_HIGH, 20f, 1.1f),
+        )
+        for ((type, _, _) in expectedDefaults) {
+            seedLegacyMargin(type, 2.0f)
+        }
+
+        // Act / Assert: each type falls back to its own unit default in both units;
+        // its legacy key stays a Float with the exact seeded value, and no canonical
+        // key or marker appears for any type.
+        for ((type, expectedMgdl, expectedMmol) in expectedDefaults) {
+            Applic.unit = 0
+            assertEquals("legacy 2.0 for $type in mg/dL mode", expectedMgdl, loadedMargin(type), 0.001f)
+
+            Applic.unit = 1
+            assertEquals("legacy 2.0 for $type in mmol mode", expectedMmol, loadedMargin(type), 0.001f)
+
+            assertNull("no canonical key may be created for $type", canonicalMargin(type))
+            assertTrue("legacy key for $type must stay a Float", alertPrefs().all[legacyKey(type)] is Float)
+            assertLegacyUnchanged(type, 2.0f)
+            assertNoMigrationMarker()
+        }
+    }
+
+    @Test
+    fun loadSaveRollbackAfterConsciousCanonicalWriteLeavesAllPrefsIdenticalUntilNextChange() {
+        // Arrange (Pflichtfall 13 + 16c): legacy-only 10, then a conscious change to
+        // 15 mg/dL creates the canonical key ("migration" by conscious write only).
+        seedLegacyMargin(AlertType.VERY_LOW, 10f)
+        Applic.unit = 0
+        val initial = AlertRepository.loadConfig(AlertType.VERY_LOW)
+        assertEquals(10f, initial.rearmMargin!!, 0.001f)
+        AlertRepository.saveConfig(initial.copy(rearmMargin = 15f))
+        assertEquals(15, canonicalMargin(AlertType.VERY_LOW))
+        assertLegacyUnchanged(AlertType.VERY_LOW, 10f)
+
+        // Warm-up: the very first load/save round trips can materialise one-time
+        // state (e.g. the default-threshold migration flag, cleanup flag, defaults
+        // for missing keys) that is unrelated to the rearm margin. One unchanged
+        // round trip in both units before the snapshot ensures the snapshot is the
+        // steady state; the rollback assertion below then isolates the rearm guard.
+        Applic.unit = 1
+        val warmMmol = AlertRepository.loadConfig(AlertType.VERY_LOW)
+        assertEquals(0.8f, warmMmol.rearmMargin!!, 0.001f)
+        AlertRepository.saveConfig(warmMmol)
+        Applic.unit = 0
+        val warmMgdl = AlertRepository.loadConfig(AlertType.VERY_LOW)
+        assertEquals(15f, warmMgdl.rearmMargin!!, 0f)
+        AlertRepository.saveConfig(warmMgdl)
+        assertEquals(15, canonicalMargin(AlertType.VERY_LOW))
+
+        // Arrange: snapshot of every preference (keys, values and stored types).
+        val snapshot = HashMap(alertPrefs().all)
+
+        // Act: unchanged load+save in mmol and in mg/dL (the rollback round trip).
+        repeat(2) {
+            Applic.unit = 1
+            val loadedMmol = AlertRepository.loadConfig(AlertType.VERY_LOW)
+            assertEquals(0.8f, loadedMmol.rearmMargin!!, 0.001f)
+            AlertRepository.saveConfig(loadedMmol)
+
+            Applic.unit = 0
+            val loadedMgdl = AlertRepository.loadConfig(AlertType.VERY_LOW)
+            assertEquals(15f, loadedMgdl.rearmMargin!!, 0f)
+            AlertRepository.saveConfig(loadedMgdl)
+        }
+
+        // Assert: prefs are completely identical to the snapshot, and the legacy
+        // key is still the exact Float 10.
+        assertEquals(
+            "prefs must be identical after unchanged load/save round trips",
+            snapshot,
+            HashMap(alertPrefs().all),
+        )
+        assertTrue(alertPrefs().all[legacyKey(AlertType.VERY_LOW)] is Float)
+        assertLegacyUnchanged(AlertType.VERY_LOW, 10f)
+        assertEquals(15, canonicalMargin(AlertType.VERY_LOW))
+        assertNoMigrationMarker()
+
+        // Act: a conscious change 15 -> 16 mg/dL.
+        Applic.unit = 0
+        val beforeChange = AlertRepository.loadConfig(AlertType.VERY_LOW)
+        AlertRepository.saveConfig(beforeChange.copy(rearmMargin = 16f))
+
+        // Assert: only the canonical key deviates from the snapshot; every other
+        // key (names, values, types) is unchanged and the legacy float is identical.
+        val after = HashMap(alertPrefs().all)
+        assertEquals(snapshot.keys, after.keys)
+        assertEquals(16, canonicalMargin(AlertType.VERY_LOW))
+        assertTrue(after[canonicalKey(AlertType.VERY_LOW)] == 16)
+        for ((key, value) in snapshot) {
+            if (key != canonicalKey(AlertType.VERY_LOW)) {
+                assertEquals("pref $key must be unchanged by the conscious margin change", value, after[key])
+            }
+        }
+        assertTrue(after[legacyKey(AlertType.VERY_LOW)] is Float)
+        assertLegacyUnchanged(AlertType.VERY_LOW, 10f)
+        assertNoMigrationMarker()
+        assertEquals(16f, loadedMargin(AlertType.VERY_LOW), 0f)
+    }
+
+    @Test
+    fun syncRoundTripInBothUnitDirectionsPreservesCanonical10AndRealChangeWrites11() {
+        // Arrange (Pflichtfall 14, direction 1): canonical 10 on a mmol watch;
+        // the phone (mg/dL) sends the same physical margin as 10.
+        seedCanonicalMargin(AlertType.VERY_LOW, 10)
+        Applic.unit = 1
+
+        // Act: phone(mg/dL) -> watch(mmol)
+        val applied1 = WearAlertConfigSync.apply(
+            syncSnapshot(sourceIsMmol = false, rearmMargin = 10f),
+            targetIsMmol = true,
+        )
+
+        // Assert: applied, but canonical stays 10 (not 11).
+        assertEquals(1, applied1)
+        assertEquals(10, canonicalMargin(AlertType.VERY_LOW))
+        assertNull(legacyMargin(AlertType.VERY_LOW))
+        assertNoMigrationMarker()
+
+        // Act (return leg): the watch's own snapshot, taken in mmol (shows 0.6),
+        // applied back to a mg/dL target.
+        val watchSnapshotMmol = WearAlertConfigSync.currentSnapshot()
+        assertTrue(watchSnapshotMmol.sourceIsMmol)
+        assertEquals(
+            0.6f,
+            watchSnapshotMmol.configs.first { it.type == AlertType.VERY_LOW }.rearmMargin!!,
+            0.001f,
+        )
+        Applic.unit = 0
+        val appliedBack1 = WearAlertConfigSync.apply(watchSnapshotMmol, targetIsMmol = false)
+
+        // Assert: canonical still 10; reads 10 mg/dL and 0.6 mmol.
+        assertEquals(watchSnapshotMmol.configs.size, appliedBack1)
+        assertEquals(10, canonicalMargin(AlertType.VERY_LOW))
+        assertEquals(10f, loadedMargin(AlertType.VERY_LOW), 0.001f)
+        Applic.unit = 1
+        assertEquals(0.6f, loadedMargin(AlertType.VERY_LOW), 0.001f)
+        assertNull(legacyMargin(AlertType.VERY_LOW))
+        assertNoMigrationMarker()
+
+        // Arrange (Pflichtfall 14, direction 2): fresh state, canonical 10 on a
+        // mg/dL watch; the phone (mmol) sends the same physical margin as 0.6.
+        alertPrefs().edit().clear().commit()
+        WearAlertConfigSyncTests.NativeAlarmSink.reset()
+        resetAlertRepositoryFlags()
+        seedCanonicalMargin(AlertType.VERY_LOW, 10)
+        Applic.unit = 0
+
+        // Act: phone(mmol) -> watch(mg/dL)
+        val applied2 = WearAlertConfigSync.apply(
+            syncSnapshot(sourceIsMmol = true, rearmMargin = 0.6f),
+            targetIsMmol = false,
+        )
+
+        // Assert: applied, canonical stays 10.
+        assertEquals(1, applied2)
+        assertEquals(10, canonicalMargin(AlertType.VERY_LOW))
+        assertNull(legacyMargin(AlertType.VERY_LOW))
+        assertNoMigrationMarker()
+
+        // Act (return leg): the watch's own snapshot, taken in mg/dL (shows 10),
+        // applied back to a mmol target.
+        val watchSnapshotMgdl = WearAlertConfigSync.currentSnapshot()
+        assertFalse(watchSnapshotMgdl.sourceIsMmol)
+        assertEquals(
+            10f,
+            watchSnapshotMgdl.configs.first { it.type == AlertType.VERY_LOW }.rearmMargin!!,
+            0.001f,
+        )
+        Applic.unit = 1
+        val appliedBack2 = WearAlertConfigSync.apply(watchSnapshotMgdl, targetIsMmol = true)
+
+        // Assert: canonical still 10; reads 0.6 mmol and 10 mg/dL.
+        assertEquals(watchSnapshotMgdl.configs.size, appliedBack2)
+        assertEquals(10, canonicalMargin(AlertType.VERY_LOW))
+        assertEquals(0.6f, loadedMargin(AlertType.VERY_LOW), 0.001f)
+        Applic.unit = 0
+        assertEquals(10f, loadedMargin(AlertType.VERY_LOW), 0.001f)
+        assertNull(legacyMargin(AlertType.VERY_LOW))
+        assertNoMigrationMarker()
+
+        // Arrange (contrast): a real user change is not an unchanged echo —
+        // canonical 20 (1.1 mmol) on a mmol watch, user sets 0.6 mmol.
+        seedCanonicalMargin(AlertType.VERY_LOW, 20)
+        Applic.unit = 1
+        val loaded = AlertRepository.loadConfig(AlertType.VERY_LOW)
+        assertEquals(1.1f, loaded.rearmMargin!!, 0.001f)
+
+        // Act
+        AlertRepository.saveConfig(loaded.copy(rearmMargin = 0.6f))
+
+        // Assert: the real change rounds exactly once to canonical 11.
+        assertEquals(11, canonicalMargin(AlertType.VERY_LOW))
+        assertEquals(0.6f, loadedMargin(AlertType.VERY_LOW), 0.001f)
+        Applic.unit = 0
+        assertEquals(11f, loadedMargin(AlertType.VERY_LOW), 0.001f)
+        assertNoMigrationMarker()
+    }
+
+    @Test
+    fun syncWithUnchangedMarginButChangedNeighbourAppliesNeighbourAndPreservesCanonical10() {
+        // Arrange (Pflichtfall 15): canonical 10 on a mmol watch; the phone sends
+        // the unchanged margin (0.6 mmol) but a changed neighbour (snooze 25).
+        seedCanonicalMargin(AlertType.VERY_LOW, 10)
+        Applic.unit = 1
+
+        // Act
+        val applied = WearAlertConfigSync.apply(
+            syncSnapshot(sourceIsMmol = true, rearmMargin = 0.6f, defaultSnoozeMinutes = 25),
+            targetIsMmol = true,
+        )
+
+        // Assert: canonical stays 10, and snooze 25 proves the sync really applied
+        // (the unchanged margin alone could not prove resolve/save ran).
+        assertEquals(1, applied)
+        assertEquals(10, canonicalMargin(AlertType.VERY_LOW))
+        assertNull(legacyMargin(AlertType.VERY_LOW))
+        assertNoMigrationMarker()
+        assertEquals(25, AlertRepository.loadConfig(AlertType.VERY_LOW).defaultSnoozeMinutes)
+        assertEquals(0.6f, loadedMargin(AlertType.VERY_LOW), 0.001f)
     }
 }
