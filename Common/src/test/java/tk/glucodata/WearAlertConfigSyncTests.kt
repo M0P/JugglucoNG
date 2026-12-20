@@ -32,7 +32,6 @@ internal fun resetAlertRepositoryFlags() {
     listOf(
         "defaultThresholdMigrationDone",
         "hiddenLegacyAlertCleanupDone",
-        "rearmMarginUnitMigrationDone",
     ).forEach { name ->
         val field = AlertRepository::class.java.getDeclaredField(name)
         field.isAccessible = true
