@@ -20,11 +20,17 @@ object AlertRepository {
     private const val LOG_ID = "AlertRepository"
     private const val PREFS_NAME = "tk.glucodata.alerts"
     private const val DEFAULT_THRESHOLD_MIGRATION_KEY = "alert_threshold_defaults_v3"
-    private const val REARM_MARGIN_UNIT_MIGRATION_KEY = "alert_rearm_margin_unit_v1"
     private const val MGDL_PER_MMOL = 18.0182f
     // UI limits: 3 mmol/L (0..3) and 50 mg/dL (0..50).
     private const val MAX_REARM_MARGIN_MMOL = 3f
     private const val MAX_REARM_MARGIN_MGDL = 50f
+    // One canonical upper bound in mg/dL covering both UI maxima (the slider
+    // reaches 3 mmol/L or 50 mg/dL). Left unrounded (the ticket rounds to 54)
+    // so a legacy value stored at 3.0 mmol/L (54.0546) is not discarded as
+    // implausible after switching to mg/dL. Whole mg/dL values are <= 54, so
+    // both bounds act identically on the new Int key.
+    private val MAX_REARM_MARGIN_CANONICAL_MGDL =
+        maxOf(MAX_REARM_MARGIN_MGDL, MAX_REARM_MARGIN_MMOL * MGDL_PER_MMOL)
     private const val KEY_NOTIFICATION_DISMISS_ACTION = "notification_dismiss_action"
     private const val KEY_SAME_DIRECTION_SUPPRESSION_MINUTES = "same_direction_suppression_min"
     private const val KEY_ACKNOWLEDGED_HIGH_COVERAGE = "acknowledged_high_coverage"
@@ -33,8 +39,6 @@ object AlertRepository {
     private var hiddenLegacyAlertCleanupDone = false
     @Volatile
     private var defaultThresholdMigrationDone = false
-    @Volatile
-    private var rearmMarginUnitMigrationDone = false
     @Volatile
     private var cachedNativeLossWaitMinutes: Int? = null
     
@@ -81,84 +85,59 @@ object AlertRepository {
 
     // Rearm hysteresis. 0 is a meaningful stored value (explicit opt-out), so
     // reads are contains()-guarded instead of takeIf { it > 0 }-normalised.
+    // The legacy key holds a bare display-unit float and is read-only from now
+    // on: no path may write, remove or otherwise modify it (no migration).
     private fun keyRearmMargin(type: AlertType) = "alert_${type.id}_rearmMargin"
+    // Canonical rearm margin, whole mg/dL.
+    private fun keyRearmMarginMgdl(type: AlertType) = "alert_${type.id}_rearmMarginMgdl"
     private fun keyRearmMinInterval(type: AlertType) = "alert_${type.id}_rearmMinIntervalMin"
 
+    /**
+     * Reads the rearm margin in display units. Never writes back.
+     *
+     * The canonical key holds whole mg/dL. The legacy display-unit float key is
+     * only a read-only fallback; its unit is ambiguous, so an unambiguous value
+     * is interpreted as mg/dL without guessing or migrating.
+     */
     private fun readRearmMargin(type: AlertType, default: Float?): Float? {
-        ensureRearmMarginUnitMigration()
-        val key = keyRearmMargin(type)
-        if (!prefs.contains(key)) return default
-        val stored = prefs.getFloat(key, 0f)
-        if (!stored.isFinite()) return default
-        // Persisted canonically in mg/dL; the evaluator wants display units.
-        val isMmol = Applic.unit == 1
-        val display = if (isMmol) roundToTenth(stored / MGDL_PER_MMOL) else stored.coerceAtLeast(0f)
-        val max = if (isMmol) MAX_REARM_MARGIN_MMOL else MAX_REARM_MARGIN_MGDL
-        if (display > max) {
-            Log.w(LOG_ID, "Ignoring implausible rearm margin $display for $type (stored ${stored}mg/dL, max $max)")
+        val canonicalKey = keyRearmMarginMgdl(type)
+        if (prefs.contains(canonicalKey)) {
+            val storedMgdl = prefs.getInt(canonicalKey, 0)
+            if (storedMgdl < 0 || storedMgdl > MAX_REARM_MARGIN_CANONICAL_MGDL) {
+                Log.w(LOG_ID, "Ignoring implausible rearm margin $storedMgdl mg/dL for $type (max $MAX_REARM_MARGIN_CANONICAL_MGDL)")
+                return default
+            }
+            return if (Applic.unit == 1) roundToTenth(storedMgdl / MGDL_PER_MMOL) else storedMgdl.toFloat()
+        }
+
+        val legacyKey = keyRearmMargin(type)
+        if (!prefs.contains(legacyKey)) return default
+        val raw = prefs.getFloat(legacyKey, 0f)
+        if (!raw.isFinite()) {
+            Log.w(LOG_ID, "Ignoring non-finite legacy rearm margin $raw for $type")
             return default
         }
-        return display.coerceAtLeast(0f)
+        if (raw < 0f) {
+            Log.w(LOG_ID, "Ignoring negative legacy rearm margin $raw for $type")
+            return default
+        }
+        // Explicit opt-out stays 0 in both units.
+        if (raw == 0f) return 0f
+        if (raw > MAX_REARM_MARGIN_CANONICAL_MGDL) {
+            Log.w(LOG_ID, "Ignoring implausible legacy rearm margin $raw for $type (max $MAX_REARM_MARGIN_CANONICAL_MGDL)")
+            return default
+        }
+        if (raw <= MAX_REARM_MARGIN_MMOL) {
+            // (0, 3.0] fits both the mmol/L and the mg/dL slider range: the unit
+            // is ambiguous, so never guess.
+            Log.w(LOG_ID, "Ignoring ambiguous legacy rearm margin $raw for $type (could be mmol/L or mg/dL)")
+            return default
+        }
+        // Above the mmol slider range the legacy value can only be mg/dL.
+        return if (Applic.unit == 1) roundToTenth(raw / MGDL_PER_MMOL) else raw
     }
 
     private fun roundToTenth(value: Float): Float = Math.round(value * 10f) / 10f
-
-    /**
-     * The rearm margin used to be persisted as a bare float in the display unit,
-     * while its default is unit-dependent. A margin written in mg/dL (such as the
-     * 10 mg/dL default) then became a 10 mmol/L hysteresis after a unit switch and
-     * could never clear, permanently silencing the alert.
-     *
-     * One-time migration: interpret a legacy mmol-mode value above the UI maximum
-     * as mg/dL, convert it and re-persist every margin canonically in mg/dL. In
-     * mg/dL mode the legacy value already is canonical.
-     */
-    private fun ensureRearmMarginUnitMigration() {
-        if (rearmMarginUnitMigrationDone) {
-            return
-        }
-        synchronized(this) {
-            if (rearmMarginUnitMigrationDone) {
-                return
-            }
-            if (prefs.getBoolean(REARM_MARGIN_UNIT_MIGRATION_KEY, false)) {
-                rearmMarginUnitMigrationDone = true
-                return
-            }
-
-            val isMmol = Applic.unit == 1
-            prefs.edit {
-                AlertType.entries.forEach { type ->
-                    val key = keyRearmMargin(type)
-                    if (prefs.contains(key)) {
-                        val raw = prefs.getFloat(key, 0f)
-                        if (raw.isFinite() && raw > 0f) {
-                            // The value is legacy in display units: mmol/L in
-                            // mmol mode, already canonical mg/dL in mg/dL mode.
-                            val canonical = if (isMmol) {
-                                val displayValue = if (raw > MAX_REARM_MARGIN_MMOL) {
-                                    // Above the UI maximum the legacy value was
-                                    // written in mg/dL (e.g. the 10 mg/dL
-                                    // default), not mmol/L.
-                                    val display = roundToTenth(raw / MGDL_PER_MMOL)
-                                    Log.i(LOG_ID, "Converting legacy rearm margin $raw for $type to $display mmol/L")
-                                    display
-                                } else {
-                                    raw
-                                }
-                                displayValue * MGDL_PER_MMOL
-                            } else {
-                                raw
-                            }
-                            putFloat(key, canonical)
-                        }
-                    }
-                }
-                putBoolean(REARM_MARGIN_UNIT_MIGRATION_KEY, true)
-            }
-            rearmMarginUnitMigrationDone = true
-        }
-    }
 
     private fun readRearmMinInterval(type: AlertType, default: Int?): Int? {
         val key = keyRearmMinInterval(type)
@@ -620,10 +599,13 @@ object AlertRepository {
     }
     
     private fun saveToPrefs(config: AlertConfig) {
-        ensureRearmMarginUnitMigration()
         if (config.type == AlertType.SENSOR_EXPIRY) {
             adoptOpenWindowsForNewExpiryThresholds(config)
         }
+        val isMmol = Applic.unit == 1
+        // The display value currently stored (or the unit default when nothing is
+        // stored); compared against the value being saved below.
+        val effective = readRearmMargin(config.type, AlertDefaults.defaultConfig(config.type, isMmol).rearmMargin)
         prefs.edit {
             putBoolean(keyEnabled(config.type), config.enabled)
             if (config.threshold != null) putFloat(keyThreshold(config.type), config.threshold) else remove(keyThreshold(config.type))
@@ -659,16 +641,22 @@ object AlertRepository {
             putBoolean(keyEarlyTrigger(config.type), config.earlyTriggerEnabled)
             putBoolean(keySoundDelayEnabled(config.type), config.soundDelayEnabled)
             putInt(keySoundDelaySeconds(config.type), sanitizeSoundDelaySeconds(config.type, config.soundDelaySeconds))
-            // Stored canonically in mg/dL; the config carries display units.
-            // 1 mmol/L == 18.0182 mg/dL, so a display (mmol/L) value must be
-            // multiplied to obtain canonical mg/dL.
-            if (config.rearmMargin != null) {
-                putFloat(
-                    keyRearmMargin(config.type),
-                    config.rearmMargin.coerceAtLeast(0f) * (if (Applic.unit == 1) MGDL_PER_MMOL else 1f)
-                )
+            // Rounding happens exactly once, on a conscious user change (or a
+            // real value change), never on read. The stored form is whole
+            // mg/dL. Re-saving the unchanged display value must not rewrite it
+            // from the rounded display value: 10 mg/dL shown as 0.6 mmol/L
+            // would otherwise round-trip to 11.
+            if (config.rearmMargin == null) {
+                remove(keyRearmMarginMgdl(config.type))
+            } else if (effective != null && effective == config.rearmMargin) {
+                // Unchanged display value: independent saves and sync echoes keep
+                // the stored canonical value instead of re-deriving it. The
+                // legacy display-unit key is never touched.
             } else {
-                remove(keyRearmMargin(config.type))
+                putInt(
+                    keyRearmMarginMgdl(config.type),
+                    Math.round(config.rearmMargin.coerceAtLeast(0f) * (if (isMmol) MGDL_PER_MMOL else 1f))
+                )
             }
             if (config.rearmMinIntervalMinutes != null) putInt(keyRearmMinInterval(config.type), config.rearmMinIntervalMinutes.coerceAtLeast(0)) else remove(keyRearmMinInterval(config.type))
             putBoolean(keyPreLowEvidence(config.type), config.preLowEvidenceEnabled)
