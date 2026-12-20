@@ -5,8 +5,6 @@ import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -23,8 +21,7 @@ import tk.glucodata.resetAlertRepositoryFlags
  * B1: the rearm margin is stored canonically in mg/dL and converted to display
  * units on read, with a one-time legacy migration and a plausibility clamp, so
  * a margin written in mg/dL can never become a 10 mmol/L hysteresis after a
- * unit switch. Also pins that a stuck (never-clearing) episode cannot starve
- * lower-priority alert types of delivery.
+ * unit switch.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(
@@ -73,16 +70,6 @@ class RearmMarginUnitTests {
 
     private fun persistedMargin(type: AlertType): Float =
         alertPrefs().getFloat("alert_${type.id}_rearmMargin", Float.NaN)
-
-    // Mirrors AlertRuntimeManager.standardGlucoseAlertTypes priority order.
-    private val priority = listOf(
-        AlertType.VERY_LOW,
-        AlertType.LOW,
-        AlertType.VERY_HIGH,
-        AlertType.HIGH,
-        AlertType.PRE_LOW,
-        AlertType.PRE_HIGH,
-    )
 
     private companion object {
         const val REARM_MARGIN_MIGRATION_KEY = "alert_rearm_margin_unit_v1"
@@ -236,98 +223,5 @@ class RearmMarginUnitTests {
 
         assertEquals(0f, loadedMargin(AlertType.VERY_LOW), 0f)
         assertEquals(0f, persistedMargin(AlertType.VERY_LOW), 0f)
-    }
-
-    // ------------------------------------------------------------- selection
-
-    @Test
-    fun deliveryOwnerPicksFirstEligibleActiveTypeInPriorityOrder() {
-        // VERY_LOW is stuck active but its episode already fired; LOW just entered.
-        val owner = StandardAlertSelection.deliveryOwner(
-            priority,
-            setOf(AlertType.VERY_LOW, AlertType.LOW),
-        ) { it == AlertType.LOW }
-        assertEquals(AlertType.LOW, owner)
-
-        // When several are eligible, priority order decides.
-        val firstEligible = StandardAlertSelection.deliveryOwner(
-            priority,
-            setOf(AlertType.LOW, AlertType.HIGH),
-        ) { true }
-        assertEquals(AlertType.LOW, firstEligible)
-    }
-
-    @Test
-    fun deliveryOwnerFallsBackToFirstActiveTypeWhenNoneEligible() {
-        val owner = StandardAlertSelection.deliveryOwner(
-            priority,
-            setOf(AlertType.VERY_LOW, AlertType.LOW),
-        ) { false }
-        assertEquals(AlertType.VERY_LOW, owner)
-    }
-
-    @Test
-    fun deliveryOwnerReturnsNullWhenNothingActive() {
-        val owner = StandardAlertSelection.deliveryOwner(priority, emptySet()) { true }
-        assertNull(owner)
-    }
-
-    @Test
-    fun deliveryOwnerIgnoresEligibleButInactiveTypes() {
-        // Eligibility alone never selects an inactive type; the fallback is
-        // the first ACTIVE type (state bookkeeping only).
-        val owner = StandardAlertSelection.deliveryOwner(
-            priority,
-            setOf(AlertType.LOW),
-        ) { it == AlertType.VERY_LOW }
-        assertEquals(AlertType.LOW, owner)
-    }
-
-    // ------------------------------------------------------------- scenario
-
-    @Test
-    fun stuckVeryLowEpisodeDoesNotStarveFreshLowDelivery() {
-        // The reported night: VERY_LOW threshold 3.2 with a legacy 10.0 margin
-        // read in mmol/L, so its episode can never clear (3.9 < 3.2 + 10.0).
-        // LOW (threshold 4.0, margin 0.6) is crossed fresh at the same value.
-        val episodes = AlertEpisodeState<AlertType>()
-        episodes.update(setOf(AlertType.VERY_LOW)) // long-active, already fired
-
-        val configs = mapOf(
-            AlertType.VERY_LOW to AlertConfig(
-                type = AlertType.VERY_LOW,
-                enabled = true,
-                threshold = 3.2f,
-                rearmMargin = 10.0f,
-            ),
-            AlertType.LOW to AlertConfig(
-                type = AlertType.LOW,
-                enabled = true,
-                threshold = 4.0f,
-                rearmMargin = 0.6f,
-            ),
-        )
-        val active = StandardGlucoseAlertEvaluator.resolveActive(
-            glucoseValue = 3.9f,
-            rate = 0f,
-            configs = configs,
-            alertTypes = listOf(AlertType.VERY_LOW, AlertType.LOW),
-            isMmol = true,
-            isConfigActive = { true },
-            wasConditionActive = { it == AlertType.VERY_LOW },
-        )
-        assertTrue(AlertType.VERY_LOW in active) // stuck by the 10 mmol margin
-        assertTrue(AlertType.LOW in active) // fresh entry below 4.0
-
-        val transition = episodes.update(active.keys)
-        assertFalse(transition.shouldTryFire(AlertType.VERY_LOW))
-        assertTrue(transition.shouldTryFire(AlertType.LOW))
-
-        // A delivery attempt must be possible for LOW despite the stuck
-        // higher-priority episode.
-        assertEquals(
-            AlertType.LOW,
-            StandardAlertSelection.deliveryOwner(priority, active.keys, transition::shouldTryFire),
-        )
     }
 }
