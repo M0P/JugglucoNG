@@ -31,6 +31,31 @@ object AlertRepository {
     // both bounds act identically on the new Int key.
     private val MAX_REARM_MARGIN_CANONICAL_MGDL =
         maxOf(MAX_REARM_MARGIN_MGDL, MAX_REARM_MARGIN_MMOL * MGDL_PER_MMOL)
+    // Canonical glucose bounds (whole mg/dL Int) and the legacy unit heuristic
+    // for threshold and deltaBorder floats.
+    //
+    // Measurement range: sensors typically report 40-400 mg/dL
+    // (2.2-22.2 mmol/L); FreeStyle Libre 3 reports up to 500 mg/dL and Libre
+    // Select 40-405 mg/dL (2.2-22.5 mmol/L). UI maxima: threshold slider up to
+    // 500 mg/dL (custom) and 270 mg/dL (PERSISTENT_HIGH); deltaBorder up to
+    // 300 mg/dL or 17.0 mmol/L (= 306.3 mg/dL). 500 mg/dL covers the largest
+    // sensor and UI bound.
+    //
+    // Because the maximum plausible mmol/L value (22.5) is below the minimum
+    // plausible mg/dL value (40), the legacy units do not overlap: a legacy
+    // value <= 22.5 can only be mmol/L, >= 40 can only be mg/dL, and values
+    // strictly between 22.5 and 40 are implausible in both units (type
+    // default, nothing persisted).
+    private const val MAX_GLUCOSE_CANONICAL_MGDL = 500f
+    // Delta thresholds cannot be classified by sensor range (2 mg/dL vs
+    // 2 mmol/L). Their UI slider ranges are 0.1-2.5 mmol/L and 1-40 mg/dL:
+    // [0.1, 1) fits only mmol/L, [1, 2.5] is ambiguous (type default, never
+    // guess), and (2.5, MAX_DELTA_THRESHOLD_CANONICAL_MGDL] is unambiguously
+    // mg/dL. The bound is max(40 mg/dL UI max, 2.5 mmol/L * 18.0182 =
+    // 45.0455), kept unrounded so a legacy value at the mmol/L slider maximum
+    // survives.
+    private val MAX_DELTA_THRESHOLD_CANONICAL_MGDL =
+        maxOf(40f, 2.5f * MGDL_PER_MMOL)
     private const val KEY_NOTIFICATION_DISMISS_ACTION = "notification_dismiss_action"
     private const val KEY_SAME_DIRECTION_SUPPRESSION_MINUTES = "same_direction_suppression_min"
     private const val KEY_ACKNOWLEDGED_HIGH_COVERAGE = "acknowledged_high_coverage"
@@ -50,7 +75,11 @@ object AlertRepository {
     
     // Keys for SharedPreferences
     private fun keyEnabled(type: AlertType) = "alert_${type.id}_enabled"
+    // Legacy threshold display-unit float. Strictly read-only from now on: no
+    // path writes, removes or modifies it.
     private fun keyThreshold(type: AlertType) = "alert_${type.id}_threshold"
+    // Canonical threshold, whole mg/dL.
+    private fun keyThresholdMgdl(type: AlertType) = "alert_${type.id}_thresholdMgdl"
     private fun keyDuration(type: AlertType) = "alert_${type.id}_duration"
     private fun keyForecast(type: AlertType) = "alert_${type.id}_forecast"
     private fun keyDeliveryMode(type: AlertType) = "alert_${type.id}_delivery"
@@ -73,9 +102,14 @@ object AlertRepository {
     private fun keyRetryInterval(type: AlertType) = "alert_${type.id}_retryInt"
     private fun keyRetryCount(type: AlertType) = "alert_${type.id}_retryCnt"
     // Delta-counter keys (FALLING_FAST / RISING_FAST)
+    // Legacy display-unit floats. Strictly read-only from now on: no path
+    // writes, removes or modifies them.
     private fun keyDeltaThreshold(type: AlertType) = "alert_${type.id}_deltaThreshold"
     private fun keyDeltaCount(type: AlertType) = "alert_${type.id}_deltaCount"
     private fun keyDeltaBorder(type: AlertType) = "alert_${type.id}_deltaBorder"
+    // Canonical delta threshold / border, whole mg/dL.
+    private fun keyDeltaThresholdMgdl(type: AlertType) = "alert_${type.id}_deltaThresholdMgdl"
+    private fun keyDeltaBorderMgdl(type: AlertType) = "alert_${type.id}_deltaBorderMgdl"
     private fun keyDeltaInterval(type: AlertType) = "alert_${type.id}_deltaInterval"
     private fun keyEarlyTrigger(type: AlertType) = "alert_${type.id}_earlyTrigger"
 
@@ -138,6 +172,109 @@ object AlertRepository {
     }
 
     private fun roundToTenth(value: Float): Float = Math.round(value * 10f) / 10f
+
+    /**
+     * Reads a glucose threshold / deltaBorder value in display units. Never writes back.
+     *
+     * The canonical key ([canonicalKey]) holds whole mg/dL. The legacy
+     * display-unit float ([legacyKey]) is a read-only fallback. The sensor range
+     * does not overlap between the units: a legacy value <= 22.5 can only be
+     * mmol/L, >= 40 can only be mg/dL, and values strictly between 22.5 and 40
+     * are implausible in both units (type default, nothing persisted). A legacy
+     * `0` takes the mmol/L branch and reads as 0; the caller's `takeIf { it > 0 }`
+     * treats it like today's missing/disabled threshold.
+     */
+    private fun readGlucoseValue(
+        type: AlertType,
+        canonicalKey: String,
+        legacyKey: String,
+        default: Float?,
+    ): Float? {
+        if (prefs.contains(canonicalKey)) {
+            val storedMgdl = prefs.getInt(canonicalKey, 0)
+            if (storedMgdl < 0 || storedMgdl > MAX_GLUCOSE_CANONICAL_MGDL) {
+                Log.w(LOG_ID, "Ignoring implausible $canonicalKey value $storedMgdl mg/dL for $type (max $MAX_GLUCOSE_CANONICAL_MGDL)")
+                return default
+            }
+            return if (Applic.unit == 1) roundToTenth(storedMgdl / MGDL_PER_MMOL) else storedMgdl.toFloat()
+        }
+
+        if (!prefs.contains(legacyKey)) return default
+        val raw = prefs.getFloat(legacyKey, 0f)
+        if (!raw.isFinite()) {
+            Log.w(LOG_ID, "Ignoring non-finite legacy $legacyKey value $raw for $type")
+            return default
+        }
+        if (raw < 0f) {
+            Log.w(LOG_ID, "Ignoring negative legacy $legacyKey value $raw for $type")
+            return default
+        }
+        if (raw <= 22.5f) {
+            // mmol/L-only range; a legacy 0 stays 0 and is normalised by the caller.
+            return if (Applic.unit == 1) raw else raw * MGDL_PER_MMOL
+        }
+        if (raw < 40f) {
+            Log.w(LOG_ID, "Ignoring implausible legacy $legacyKey value $raw for $type (between 22.5 mmol/L and 40 mg/dL)")
+            return default
+        }
+        // >= 40 can only be mg/dL (sensor range: typical 40-400, Libre Select
+        // 40-405, Libre 3 up to 500 mg/dL).
+        return if (Applic.unit == 1) roundToTenth(raw / MGDL_PER_MMOL) else raw
+    }
+
+    /**
+     * Reads the delta threshold in display units. Never writes back.
+     *
+     * The canonical key holds whole mg/dL. The legacy display-unit float is a
+     * read-only fallback: the sensor range cannot distinguish 2 mg/dL from
+     * 2 mmol/L, so the UI slider ranges decide. [0.1, 1) fits only the mmol/L
+     * slider (0.1-2.5) and is read as mmol/L; [1, 2.5] fits both sliders and is
+     * ambiguous (type default, nothing persisted, never guess); above 2.5 up to
+     * [MAX_DELTA_THRESHOLD_CANONICAL_MGDL] can only be mg/dL (including a
+     * mmol/L -> mg/dL value written by the old sync).
+     */
+    private fun readDeltaThreshold(type: AlertType, default: Float?): Float? {
+        val canonicalKey = keyDeltaThresholdMgdl(type)
+        if (prefs.contains(canonicalKey)) {
+            val storedMgdl = prefs.getInt(canonicalKey, 0)
+            if (storedMgdl < 0 || storedMgdl > MAX_DELTA_THRESHOLD_CANONICAL_MGDL) {
+                Log.w(LOG_ID, "Ignoring implausible delta threshold $storedMgdl mg/dL for $type (max $MAX_DELTA_THRESHOLD_CANONICAL_MGDL)")
+                return default
+            }
+            return if (Applic.unit == 1) roundToTenth(storedMgdl / MGDL_PER_MMOL) else storedMgdl.toFloat()
+        }
+
+        val legacyKey = keyDeltaThreshold(type)
+        if (!prefs.contains(legacyKey)) return default
+        val raw = prefs.getFloat(legacyKey, 0f)
+        if (!raw.isFinite() || raw <= 0f) {
+            Log.w(LOG_ID, "Ignoring non-positive or non-finite legacy delta threshold $raw for $type")
+            return default
+        }
+        if (raw < 1f) {
+            if (raw < 0.1f) {
+                // Below both slider minima (0.1 mmol/L, 1 mg/dL).
+                Log.w(LOG_ID, "Ignoring implausible legacy delta threshold $raw for $type")
+                return default
+            }
+            // [0.1, 1): fits only the mmol/L slider range (0.1-2.5).
+            return if (Applic.unit == 1) raw else raw * MGDL_PER_MMOL
+        }
+        if (raw <= 2.5f) {
+            // [1, 2.5] fits both the mmol/L (0.1-2.5) and mg/dL (1-40) sliders:
+            // ambiguous, never guess.
+            Log.w(LOG_ID, "Ignoring ambiguous legacy delta threshold $raw for $type (could be mmol/L or mg/dL)")
+            return default
+        }
+        if (raw <= MAX_DELTA_THRESHOLD_CANONICAL_MGDL) {
+            // (2.5, 40] lies above the mmol slider maximum and in the mg/dL
+            // slider; (40, 45.0455] is a mmol/L -> mg/dL value written by the
+            // old sync. Both can only be mg/dL.
+            return if (Applic.unit == 1) roundToTenth(raw / MGDL_PER_MMOL) else raw
+        }
+        Log.w(LOG_ID, "Ignoring implausible legacy delta threshold $raw for $type (max $MAX_DELTA_THRESHOLD_CANONICAL_MGDL)")
+        return default
+    }
 
     private fun readRearmMinInterval(type: AlertType, default: Int?): Int? {
         val key = keyRearmMinInterval(type)
@@ -471,7 +608,12 @@ object AlertRepository {
         
         return default.copy(
             enabled = prefs.getBoolean(keyEnabled(type), default.enabled),
-            threshold = prefs.getFloat(keyThreshold(type), default.threshold ?: 0f).takeIf { it > 0 },
+            threshold = readGlucoseValue(
+                type,
+                keyThresholdMgdl(type),
+                keyThreshold(type),
+                default.threshold
+            )?.takeIf { it > 0 },
             durationMinutes = prefs.getInt(keyDuration(type), default.durationMinutes ?: 0).takeIf { it > 0 },
             forecastMinutes = prefs.getInt(keyForecast(type), default.forecastMinutes ?: 0).takeIf { it > 0 },
             deliveryMode = parseEnumPref(prefs.getString(keyDeliveryMode(type), default.deliveryMode.name), default.deliveryMode),
@@ -493,9 +635,14 @@ object AlertRepository {
             retryEnabled = prefs.getBoolean(keyRetryEnabled(type), false),
             retryIntervalMinutes = prefs.getInt(keyRetryInterval(type), 5),
             retryCount = prefs.getInt(keyRetryCount(type), 3),
-            deltaThreshold = prefs.getFloat(keyDeltaThreshold(type), default.deltaThreshold ?: 0f).takeIf { it > 0 },
+            deltaThreshold = readDeltaThreshold(type, default.deltaThreshold)?.takeIf { it > 0 },
             deltaCount = prefs.getInt(keyDeltaCount(type), default.deltaCount ?: 0).takeIf { it > 0 },
-            deltaBorder = prefs.getFloat(keyDeltaBorder(type), default.deltaBorder ?: 0f).takeIf { it > 0 },
+            deltaBorder = readGlucoseValue(
+                type,
+                keyDeltaBorderMgdl(type),
+                keyDeltaBorder(type),
+                default.deltaBorder
+            )?.takeIf { it > 0 },
             // Missing/0 = follow the Δ readout's global interval.
             deltaIntervalMinutes = prefs.getInt(keyDeltaInterval(type), 0).takeIf { it > 0 }
                 ?.let { GlucoseDelta.sanitizeIntervalMinutes(it) },
@@ -603,12 +750,41 @@ object AlertRepository {
             adoptOpenWindowsForNewExpiryThresholds(config)
         }
         val isMmol = Applic.unit == 1
-        // The display value currently stored (or the unit default when nothing is
-        // stored); compared against the value being saved below.
-        val effective = readRearmMargin(config.type, AlertDefaults.defaultConfig(config.type, isMmol).rearmMargin)
+        val defaults = AlertDefaults.defaultConfig(config.type, isMmol)
+        // The display values currently stored (or the unit defaults when
+        // nothing is stored); compared against the values being saved below.
+        val effective = readRearmMargin(config.type, defaults.rearmMargin)
+        val effectiveThreshold = readGlucoseValue(
+            config.type,
+            keyThresholdMgdl(config.type),
+            keyThreshold(config.type),
+            defaults.threshold
+        )
+        val effectiveDeltaThreshold = readDeltaThreshold(config.type, defaults.deltaThreshold)
+        val effectiveDeltaBorder = readGlucoseValue(
+            config.type,
+            keyDeltaBorderMgdl(config.type),
+            keyDeltaBorder(config.type),
+            defaults.deltaBorder
+        )
         prefs.edit {
             putBoolean(keyEnabled(config.type), config.enabled)
-            if (config.threshold != null) putFloat(keyThreshold(config.type), config.threshold) else remove(keyThreshold(config.type))
+            // Canonical threshold, whole mg/dL, for every type. The legacy
+            // float key is never written. Native-backed types read their
+            // threshold from Natives and are re-synced via
+            // syncNativeAlarmSettings, so their canonical value is valid but
+            // never read back from here.
+            if (config.threshold == null) {
+                remove(keyThresholdMgdl(config.type))
+            } else if (effectiveThreshold != null && effectiveThreshold == config.threshold) {
+                // Unchanged display value: keep the stored canonical value; the
+                // legacy key is never touched.
+            } else {
+                putInt(
+                    keyThresholdMgdl(config.type),
+                    Math.round(config.threshold.coerceAtLeast(0f) * (if (isMmol) MGDL_PER_MMOL else 1f))
+                )
+            }
             if (config.durationMinutes != null) putInt(keyDuration(config.type), config.durationMinutes) else remove(keyDuration(config.type))
             if (config.forecastMinutes != null) putInt(keyForecast(config.type), config.forecastMinutes) else remove(keyForecast(config.type))
             putString(keyDeliveryMode(config.type), config.deliveryMode.name)
@@ -634,9 +810,29 @@ object AlertRepository {
             putBoolean(keyRetryEnabled(config.type), config.retryEnabled)
             putInt(keyRetryInterval(config.type), config.retryIntervalMinutes)
             putInt(keyRetryCount(config.type), config.retryCount)
-            if (config.deltaThreshold != null) putFloat(keyDeltaThreshold(config.type), config.deltaThreshold) else remove(keyDeltaThreshold(config.type))
+            if (config.deltaThreshold == null) {
+                remove(keyDeltaThresholdMgdl(config.type))
+            } else if (effectiveDeltaThreshold != null && effectiveDeltaThreshold == config.deltaThreshold) {
+                // Unchanged display value: keep the stored canonical value; the
+                // legacy key is never touched.
+            } else {
+                putInt(
+                    keyDeltaThresholdMgdl(config.type),
+                    Math.round(config.deltaThreshold.coerceAtLeast(0f) * (if (isMmol) MGDL_PER_MMOL else 1f))
+                )
+            }
             if (config.deltaCount != null) putInt(keyDeltaCount(config.type), config.deltaCount) else remove(keyDeltaCount(config.type))
-            if (config.deltaBorder != null) putFloat(keyDeltaBorder(config.type), config.deltaBorder) else remove(keyDeltaBorder(config.type))
+            if (config.deltaBorder == null) {
+                remove(keyDeltaBorderMgdl(config.type))
+            } else if (effectiveDeltaBorder != null && effectiveDeltaBorder == config.deltaBorder) {
+                // Unchanged display value: keep the stored canonical value; the
+                // legacy key is never touched.
+            } else {
+                putInt(
+                    keyDeltaBorderMgdl(config.type),
+                    Math.round(config.deltaBorder.coerceAtLeast(0f) * (if (isMmol) MGDL_PER_MMOL else 1f))
+                )
+            }
             if (config.deltaIntervalMinutes != null) putInt(keyDeltaInterval(config.type), config.deltaIntervalMinutes) else remove(keyDeltaInterval(config.type))
             putBoolean(keyEarlyTrigger(config.type), config.earlyTriggerEnabled)
             putBoolean(keySoundDelayEnabled(config.type), config.soundDelayEnabled)
@@ -822,7 +1018,16 @@ object AlertRepository {
         newDefault: Float,
         isMmol: Boolean
     ) {
-        if (prefs.contains(keyThreshold(type)) || !approximatelyEquals(currentThreshold, oldDefault)) {
+        // Either key means the threshold was already configured before this
+        // migration pass: the legacy float key was written before the canonical
+        // whole-mg/dL store, and saveToPrefs now writes keyThresholdMgdl instead
+        // (the legacy key is never touched). The migration's own earlier
+        // saveToPrefs() self-write never mattered to this guard: the global
+        // alert_threshold_defaults_v3 marker ends the migration after one pass,
+        // so only keys present before the pass could suppress it.
+        if (prefs.contains(keyThreshold(type)) || prefs.contains(keyThresholdMgdl(type)) ||
+            !approximatelyEquals(currentThreshold, oldDefault)
+        ) {
             return
         }
 

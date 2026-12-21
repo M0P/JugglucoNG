@@ -12,7 +12,9 @@ import tk.glucodata.GlucoseDelta
  *
  * The delta itself stays rolling: it is recomputed for every reading over the configured
  * 1-or-5-minute window, exactly like NG's Δ readout, so the threshold is cadence-independent:
- * "10 mg/dl per 5 min" means the same on a 1-minute sensor and a 5-minute one. The *counter*,
+ * "10 mg/dl per 5 min" means the same on a 1-minute sensor and a 5-minute one. This class keeps
+ * its history and compares in mg/dL throughout; converting at the call site means a unit switch
+ * never mixes display-unit samples into the history. The *counter*,
  * however, advances only at interval checkpoints: the first steep delta starts the run (that
  * delta already covers one interval of movement), and it is re-judged at the first reading a
  * full interval later, whose rolling delta covers the adjacent, non-overlapping interval. On a
@@ -32,10 +34,14 @@ import tk.glucodata.GlucoseDelta
  * the delta metric) — checked on every reading, not just at checkpoints, and sharing the
  * once-per-run arming with the checkpoint path.
  *
- * One instance per direction, fed the current display value on every evaluation. It advances only
- * on a genuinely newer reading timestamp, so scheduler ticks (which re-pass the same reading) and
- * calibration-only display changes cannot inflate the counter. It fires once per steep run and
- * re-arms only when the run breaks; repeat nagging is left to the shared snooze / retry machinery.
+ * One instance per direction, fed the current value on every evaluation. All state held here
+ * (the history samples and [runReferenceValue]) and the `value`, `deltaThreshold` and
+ * `deltaBorder` parameters of [shouldTrigger] are in mg/dL; the display-unit -> mg/dL conversion
+ * happens at the call site in `AlertRuntimeManager`, so a display-unit switch cannot distort a
+ * run. It advances only on a genuinely newer reading timestamp, so scheduler ticks (which
+ * re-pass the same reading) and calibration-only display changes cannot inflate the counter. It
+ * fires once per steep run and re-arms only when the run breaks; repeat nagging is left to the
+ * shared snooze / retry machinery.
  */
 internal class DeltaAlarmState(private val falling: Boolean) {
     private companion object {

@@ -21,6 +21,7 @@ data class AlertRuntimeEvaluation(
 object AlertRuntimeManager {
     private const val LOG_ID = "AlertRuntimeManager"
     private const val CHECK_INTERVAL_MS = 15_000L
+    private const val MGDL_PER_MMOL = 18.0182f
 
     private var scheduler: ScheduledExecutorService? = null
     private var monitorGeneration = 0L
@@ -855,6 +856,19 @@ object AlertRuntimeManager {
             return
         }
 
+        // Convert display units -> mg/dL at the call site: DeltaAlarmState keeps
+        // its history samples, runReferenceValue and the value/threshold/border
+        // it judges in mg/dL, so a display-unit switch cannot distort a run.
+        // Verified invariant: evaluateLocked calls syncCurrentReadingLocked
+        // before this, and CurrentDisplaySource resolves the snapshot with the
+        // current Applic.unit on every evaluation; AlertRepository.loadConfig
+        // (above) re-reads threshold/border with the current unit on every
+        // evaluation. Value and conversion unit are therefore consistent here,
+        // and every stored history sample is in mg/dL.
+        val glucoseMgdl = displayToMgDl(glucoseValue)
+        val deltaThresholdMgdl = displayToMgDl(deltaThreshold)
+        val deltaBorderMgdl = displayToMgDl(deltaBorder)
+
         val activeNow = config.isActiveNow()
         val snoozed = SnoozeManager.isSnoozed(type)
         // The state advances its run counter at interval checkpoints and only returns true while
@@ -865,11 +879,11 @@ object AlertRuntimeManager {
             enabled = true,
             activeNow = activeNow,
             snoozed = snoozed,
-            value = glucoseValue,
+            value = glucoseMgdl,
             readingTimeMs = lastReadingTimeMs,
-            deltaThreshold = deltaThreshold,
+            deltaThreshold = deltaThresholdMgdl,
             deltaCount = deltaCount,
-            deltaBorder = deltaBorder,
+            deltaBorder = deltaBorderMgdl,
             intervalMinutes = config.deltaIntervalMinutes ?: deltaIntervalMinutesLocked(),
             earlyTriggerEnabled = config.earlyTriggerEnabled
         )
@@ -1033,4 +1047,12 @@ object AlertRuntimeManager {
         bootstrapLastReadingLocked()
         return lastDisplaySnapshot?.rate?.takeIf { it.isFinite() } ?: Float.NaN
     }
+
+    /**
+     * Converts a display-unit glucose value (or delta threshold/border) to mg/dL
+     * for the delta alarm state, which operates in mg/dL internally.
+     */
+    @androidx.annotation.VisibleForTesting
+    internal fun displayToMgDl(value: Float): Float =
+        if (Applic.unit == 1) value * MGDL_PER_MMOL else value
 }

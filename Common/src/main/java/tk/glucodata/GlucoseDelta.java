@@ -20,13 +20,15 @@ import java.util.Locale;
 
 /**
  * The "Δ" readout: measured change over a configurable interval (1 or 5
- * minutes), in display units. Unlike the trend arrow (an estimate over a
- * window) this is a raw measurement, an independent number to sanity-check
- * the arrow's angle and color against. Five minutes rather than one: adjacent
- * readings repeat on plain sensor noise, so a one-minute delta shows "0" next
- * to a visibly climbing chart — GDH exposes the same 1-vs-5-minute choice for
- * the same reason. The interval is a global setting; the same value drives the
- * readout and the FALLING_FAST / RISING_FAST delta alarms.
+ * minutes), in the caller's unit (display units for the readout, mg/dL for
+ * the FALLING_FAST / RISING_FAST delta alarms). Unlike the trend arrow (an
+ * estimate over a window) this is a raw measurement, an independent number to
+ * sanity-check the arrow's angle and color against. Five minutes rather than
+ * one: adjacent readings repeat on plain sensor noise, so a one-minute delta
+ * shows "0" next to a visibly climbing chart — GDH exposes the same
+ * 1-vs-5-minute choice for the same reason. The interval is a global setting;
+ * the same value drives the readout and the FALLING_FAST / RISING_FAST delta
+ * alarms.
  */
 public final class GlucoseDelta {
     public static final int DEFAULT_INTERVAL_MINUTES = 5;
